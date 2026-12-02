@@ -316,6 +316,59 @@ describe("resolveAntigravityConversationId", () => {
     );
   });
 
+  it("resolves the sessionId data key used by newer plugin-provider agents", () => {
+    // Agents created after ~2026-11-19 persist {"data":{"sessionId":"<uuid>"}}
+    // instead of conversationId; the UUID is the same conversation id on disk.
+    assert.equal(
+      resolveAntigravityConversationId(undefined, undefined, {
+        pluginProviderPersistence: { version: 1, data: { sessionId: id } },
+      }),
+      id,
+    );
+    const encoded = `plugin:${JSON.stringify({ version: 1, data: { sessionId: id } })}`;
+    assert.equal(resolveAntigravityConversationId(undefined, encoded, undefined), id);
+    assert.equal(resolveAntigravityConversationId(encoded, undefined, undefined), id);
+    assert.equal(
+      resolveAntigravityConversationId(
+        undefined,
+        `plugin:${JSON.stringify({ data: { sessionId: "dir/escape" } })}`,
+        undefined,
+      ),
+      undefined,
+    );
+    assert.equal(
+      resolveAntigravityConversationId(undefined, undefined, {
+        pluginProviderPersistence: { data: { sessionId: "../../etc/passwd" } },
+      }),
+      undefined,
+    );
+    // Array-shaped data is not a valid persistence object.
+    assert.equal(
+      resolveAntigravityConversationId(undefined, undefined, {
+        pluginProviderPersistence: { data: [id] },
+      }),
+      undefined,
+    );
+  });
+
+  it("prefers conversationId over sessionId and falls back when invalid", () => {
+    const other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    assert.equal(
+      resolveAntigravityConversationId(undefined, undefined, {
+        pluginProviderPersistence: { data: { conversationId: id, sessionId: other } },
+      }),
+      id,
+    );
+    assert.equal(
+      resolveAntigravityConversationId(undefined, undefined, {
+        pluginProviderPersistence: { data: { conversationId: "", sessionId: id } },
+      }),
+      id,
+    );
+    const encoded = `plugin:${JSON.stringify({ data: { conversationId: "dir/escape", sessionId: id } })}`;
+    assert.equal(resolveAntigravityConversationId(undefined, encoded, undefined), id);
+  });
+
   it("decodes plugin:-encoded sessionId and falls through empty nativeHandle ids", () => {
     const encoded = `plugin:${JSON.stringify({ version: 1, data: { conversationId: id } })}`;
     const emptyEncoded = `plugin:${JSON.stringify({ version: 1, data: { conversationId: "" } })}`;

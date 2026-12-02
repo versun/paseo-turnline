@@ -533,21 +533,27 @@ function sanitizeConversationId(value: unknown): string | undefined {
   return trimmed;
 }
 
+function conversationIdFromData(data: unknown): string | undefined {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const record = data as { conversationId?: unknown; sessionId?: unknown };
+  return sanitizeConversationId(record.conversationId) ?? sanitizeConversationId(record.sessionId);
+}
+
 /**
  * Plugin-provider agents encode persistence as `plugin:{"version":1,"data":
  * {"conversationId":"…"}}` in sessionId and mirror the raw object in
- * `metadata.pluginProviderPersistence`. Both resolve to the conversation id;
- * a bare UUID handle is accepted as a fallback.
+ * `metadata.pluginProviderPersistence`. Newer agents store the same UUID under
+ * the `sessionId` data key instead of `conversationId` — both resolve to the
+ * conversation id; a bare UUID handle is accepted as a fallback.
  */
 export function resolveAntigravityConversationId(
   nativeHandle: string | undefined,
   sessionId: string | undefined,
   metadata: unknown,
 ): string | undefined {
-  const fromMeta = (metadata as { pluginProviderPersistence?: { data?: unknown } } | undefined)
-    ?.pluginProviderPersistence?.data;
-  const fromData = sanitizeConversationId(
-    (fromMeta as { conversationId?: unknown } | undefined)?.conversationId,
+  const fromData = conversationIdFromData(
+    (metadata as { pluginProviderPersistence?: { data?: unknown } } | undefined)
+      ?.pluginProviderPersistence?.data,
   );
   if (fromData) return fromData;
 
@@ -559,8 +565,8 @@ export function resolveAntigravityConversationId(
       return raw;
     }
     try {
-      const parsed = JSON.parse(raw) as { data?: { conversationId?: unknown } };
-      const parsedId = sanitizeConversationId(parsed?.data?.conversationId);
+      const parsed = JSON.parse(raw) as { data?: unknown };
+      const parsedId = conversationIdFromData(parsed?.data);
       if (parsedId) return parsedId;
     } catch {
       // not a JSON handle
