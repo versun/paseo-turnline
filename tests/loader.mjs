@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 const REACT_NATIVE_STUB = `
+export const Platform = { OS: "web" };
 export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s };
 export const View = "View";
 export const Text = "Text";

@@ -133,6 +133,26 @@ export class TurnFeedStore {
     if (changed) this.emit();
   }
 
+  async retryFeeds(agentIds?: Iterable<string>) {
+    const targetIds = agentIds ? [...new Set(agentIds)] : [...this.feeds.keys()];
+    const gen = this.generation;
+    const tasks: Promise<void>[] = [];
+
+    for (const agentId of targetIds) {
+      const feed = this.feeds.get(agentId);
+      if (!feed || !feed.error) continue;
+      feed.error = undefined;
+      if (feed.entries.size === 0 && feed.liveItems.length === 0) {
+        feed.loading = true;
+      }
+      tasks.push(this.refetchTail(agentId, feed, { reset: false }, gen));
+    }
+
+    if (tasks.length === 0) return;
+    this.emit();
+    await Promise.all(tasks);
+  }
+
   async loadOlder(agentId: string) {
     const feed = this.feeds.get(agentId);
     if (!feed || !feed.hasOlder || feed.loadingOlder || !feed.startCursor) return;
@@ -533,6 +553,10 @@ export function useTurnFeeds(paseo: PluginPaseoApi, agents: { id: string; runnin
   useEffect(() => () => store.dispose(), [store]);
 
   const loadOlder = useCallback((id: string) => store.loadOlder(id), [store]);
+  const retryFeeds = useCallback(
+    (agentIds?: Iterable<string>) => store.retryFeeds(agentIds),
+    [store],
+  );
   const feeds = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  return { feeds, loadOlder };
+  return { feeds, loadOlder, retryFeeds };
 }

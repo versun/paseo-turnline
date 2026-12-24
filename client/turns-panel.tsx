@@ -1,6 +1,12 @@
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Text, View, type StyleProp, type ViewStyle } from "react-native";
+import {
+  Text,
+  View,
+  type ScrollView as NativeScrollView,
+  type StyleProp,
+  type ViewStyle,
+} from "react-native";
 import type { PluginTheme, RpcOutput } from "@getpaseo/plugin";
 import { usePaseo, useRpc, useTabState, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { FlatList, Icon, Loading, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
@@ -21,6 +27,7 @@ import {
 } from "./things-ui";
 import {
   assignUsageToTurns,
+  buildToolbarSubtitleParts,
   buildTurnSummaryText,
   computeCacheHitRate,
   computeTurnCounts,
@@ -40,6 +47,7 @@ import {
   type Turn,
   type TurnStatus,
 } from "./turn-model";
+import { useHorizontalMouseScroll } from "./web";
 
 type PaseoClient = ReturnType<typeof usePaseo>;
 type AgentListResult = Awaited<ReturnType<PaseoClient["agents"]["list"]>>;
@@ -83,16 +91,28 @@ function hasTokenUsage(usage: Turn["usage"]): boolean {
 function useWorkspaceAgents(
   paseo: PaseoClient,
   workspaceId: string,
-): { agents: AgentLite[]; loading: boolean; error?: string } {
+): { agents: AgentLite[]; loading: boolean; error?: string; retry: () => void } {
   const [agents, setAgents] = useState<AgentLite[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | undefined>(undefined);
+  const [retrySeq, setRetrySeq] = useState(0);
+  const prevScopeRef = useRef<{ paseo: PaseoClient; workspaceId: string } | null>(null);
+
+  const retry = useCallback(() => {
+    setRetrySeq((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     const ac = new AbortController();
     let subscription: AgentListSubscription | undefined;
     let unsubscribe: (() => void) | undefined;
-    setAgents([]);
+    const scopeChanged =
+      prevScopeRef.current !== null &&
+      (prevScopeRef.current.paseo !== paseo || prevScopeRef.current.workspaceId !== workspaceId);
+    prevScopeRef.current = { paseo, workspaceId };
+    if (scopeChanged) {
+      setAgents([]);
+    }
     setLoading(true);
     setError(undefined);
 
@@ -157,9 +177,9 @@ function useWorkspaceAgents(
       unsubscribe?.();
       void subscription?.release().catch(() => {});
     };
-  }, [paseo, workspaceId]);
+  }, [paseo, workspaceId, retrySeq]);
 
-  return { agents, loading, error };
+  return { agents, loading, error, retry };
 }
 
 const STATUS_LABEL: Record<TurnStatus, string> = {
@@ -722,15 +742,17 @@ export function TurnsPanel({
     [theme, layout.platform],
   );
 
-  const { agents, loading: agentsLoading, error: agentsError } = useWorkspaceAgents(
-    paseo,
-    workspaceId,
-  );
+  const {
+    agents,
+    loading: agentsLoading,
+    error: agentsError,
+    retry: retryAgents,
+  } = useWorkspaceAgents(paseo, workspaceId);
   const statusFilter: StatusFilter = state.statusFilter ?? "all";
   const selectedAgentId =
     state.agentId && agents.some((a) => a.id === state.agentId) ? state.agentId : "all";
 
-  const { feeds, loadOlder } = useTurnFeeds(paseo, agents);
+  const { feeds, loadOlder, retryFeeds } = useTurnFeeds(paseo, agents);
 
   const visibleAgents = useMemo(() => {
     if (selectedAgentId === "all") return agents;
@@ -843,6 +865,8 @@ export function TurnsPanel({
     [allTurns, statusFilter, searchQuery, titleById],
   );
 
+  const filteredCounts = useMemo(() => computeTurnCounts(filteredTurns), [filteredTurns]);
+
   const feedStatus = useMemo(() => {
     const errors = new Set<string>();
     if (agentsError) errors.add(agentsError);
@@ -858,6 +882,19 @@ export function TurnsPanel({
     }
     return { errors: [...errors], anyLoading, anyLoadingOlder, olderAgentIds };
   }, [visibleFeeds, agentsError]);
+
+  const [errorExpanded, setErrorExpanded] = useState(false);
+  useEffect(() => {
+    if (feedStatus.errors.length === 0) setErrorExpanded(false);
+  }, [feedStatus.errors.length]);
+
+  const handleRetryErrors = useCallback(() => {
+    if (agentsError) retryAgents();
+    const visibleIds = visibleFeeds.map((view) => view.agentId);
+    if (visibleIds.length > 0) {
+      void retryFeeds(visibleIds);
+    }
+  }, [agentsError, retryAgents, retryFeeds, visibleFeeds]);
 
   const expandedVisibleCount = useMemo(() => {
     if (expandedKeys.size === 0) return 0;
@@ -877,8 +914,8 @@ export function TurnsPanel({
     });
   }, []);
 
-  const hasActiveFilters =
-    searchQuery.trim().length > 0 || statusFilter !== "all" || selectedAgentId !== "all";
+  const hasTurnFilter = searchQuery.trim().length > 0 || statusFilter !== "all";
+  const hasActiveFilters = hasTurnFilter || selectedAgentId !== "all";
 
   const clearFilters = useCallback(() => {
     setSearchQuery("");
@@ -886,22 +923,15 @@ export function TurnsPanel({
     setState({ ...state, agentId: undefined, statusFilter: "all" });
   }, [setState, state]);
 
-  const subtitleParts = useMemo(() => {
-    if (counts.total === 0) return [];
-    const parts: string[] = [plural(counts.total, "turn")];
-    if (counts.tokensTotal !== undefined) parts.push(`${formatTokens(counts.tokensTotal)} tokens`);
-    if (counts.cacheHitRate !== undefined) {
-      parts.push(`${formatCacheRate(counts.cacheHitRate)} cache`);
-    }
-    if (counts.costTotal !== undefined) {
-      const formatted = formatCost(counts.costTotal);
-      if (formatted) parts.push(formatted);
-    }
-    return parts;
-  }, [counts]);
+  const subtitleParts = useMemo(
+    () => buildToolbarSubtitleParts(counts, filteredCounts, hasTurnFilter),
+    [counts, filteredCounts, hasTurnFilter],
+  );
 
   const showFilterRow =
     agents.length > 1 || counts.running > 0 || counts.failed > 0 || statusFilter !== "all";
+  const filterScrollRef = useRef<NativeScrollView>(null);
+  useHorizontalMouseScroll(filterScrollRef, showFilterRow);
   const hasOlder = feedStatus.olderAgentIds.length > 0;
 
   const loadOlderRow = (
@@ -1105,6 +1135,7 @@ export function TurnsPanel({
           {/* Filter Tag Bar */}
           {showFilterRow && (
             <ScrollView
+              ref={filterScrollRef}
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={{
@@ -1191,11 +1222,98 @@ export function TurnsPanel({
             <CalloutBox
               tone="danger"
               icon="CircleAlert"
-              text={feedStatus.errors[0]}
-              numberOfLines={2}
               theme={theme}
               tokens={tokens}
-            />
+              trailing={
+                <HoverPressable
+                  onPress={handleRetryErrors}
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry loading turns"
+                  style={({ hovered, pressed }) => ({
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 6,
+                    alignSelf: "flex-start",
+                    backgroundColor: pressed
+                      ? withAlpha(theme.colors.statusDanger, 0.22)
+                      : hovered
+                        ? withAlpha(theme.colors.statusDanger, 0.16)
+                        : withAlpha(theme.colors.statusDanger, 0.1),
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.statusDanger,
+                      fontSize: 11.5,
+                      fontWeight: "600",
+                    }}
+                  >
+                    Retry
+                  </Text>
+                </HoverPressable>
+              }
+            >
+              <HoverPressable
+                onPress={() => setErrorExpanded((v) => !v)}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: errorExpanded }}
+                accessibilityLabel={
+                  errorExpanded ? "Collapse error details" : "Expand error details"
+                }
+                style={{ gap: 4 }}
+              >
+                {errorExpanded ? (
+                  <>
+                    {feedStatus.errors.map((err, index) => (
+                      <Text
+                        key={index}
+                        selectable
+                        style={{
+                          color: theme.colors.statusDanger,
+                          fontSize: 12,
+                          lineHeight: 18,
+                        }}
+                      >
+                        {err}
+                      </Text>
+                    ))}
+                    <Text
+                      style={{
+                        color: withAlpha(theme.colors.statusDanger, 0.8),
+                        fontSize: 11,
+                        fontWeight: "600",
+                      }}
+                    >
+                      Show less
+                    </Text>
+                  </>
+                ) : (
+                  <>
+                    <Text
+                      numberOfLines={2}
+                      style={{
+                        color: theme.colors.statusDanger,
+                        fontSize: 12,
+                        lineHeight: 18,
+                      }}
+                    >
+                      {feedStatus.errors[0]}
+                    </Text>
+                    {feedStatus.errors.length > 1 && (
+                      <Text
+                        style={{
+                          color: withAlpha(theme.colors.statusDanger, 0.85),
+                          fontSize: 11,
+                          fontWeight: "600",
+                        }}
+                      >
+                        +{feedStatus.errors.length - 1} more
+                      </Text>
+                    )}
+                  </>
+                )}
+              </HoverPressable>
+            </CalloutBox>
           )}
         </View>
 

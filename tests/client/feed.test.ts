@@ -950,4 +950,105 @@ describe("TurnFeedStore", () => {
     assert.equal("arrivalSeq" in items[0], false);
     assert.equal("liveRawSeq" in items[0], false);
   });
+
+  it("retryFeeds clears errors and refetches only errored targeted feeds", async () => {
+    const mock = createMockPaseo();
+    let failA1 = true;
+    let failA2 = true;
+
+    mock.setRefetch("a1", async () => {
+      if (failA1) {
+        return { entries: [], hasOlder: false, startCursor: null, error: "a1 timeout" };
+      }
+      return {
+        entries: [
+          {
+            seqStart: 1,
+            seqEnd: 1,
+            timestamp: "2026-01-01T10:00:00Z",
+            turnId: "t1",
+            item: { type: "user_message", text: "Recovered a1" },
+          },
+        ],
+        hasOlder: false,
+        startCursor: { epoch: "e1", seq: 1 },
+        error: null,
+      };
+    });
+
+    mock.setRefetch("a2", async () => {
+      if (failA2) {
+        return { entries: [], hasOlder: false, startCursor: null, error: "a2 offline" };
+      }
+      return {
+        entries: [
+          {
+            seqStart: 1,
+            seqEnd: 1,
+            timestamp: "2026-01-01T10:01:00Z",
+            turnId: "t2",
+            item: { type: "user_message", text: "Recovered a2" },
+          },
+        ],
+        hasOlder: false,
+        startCursor: { epoch: "e1", seq: 1 },
+        error: null,
+      };
+    });
+
+    mock.setRefetch("a3", async () => ({
+      entries: [
+        {
+          seqStart: 1,
+          seqEnd: 1,
+          timestamp: "2026-01-01T10:02:00Z",
+          turnId: "t3",
+          item: { type: "user_message", text: "Healthy a3" },
+        },
+      ],
+      hasOlder: false,
+      startCursor: { epoch: "e1", seq: 1 },
+      error: null,
+    }));
+
+    const store = new TurnFeedStore(mock.paseo);
+    store.setAgents([
+      { id: "a1", running: false },
+      { id: "a2", running: false },
+      { id: "a3", running: false },
+    ]);
+    await flush();
+
+    assert.equal(store.getSnapshot().get("a1")?.error, "a1 timeout");
+    assert.equal(store.getSnapshot().get("a2")?.error, "a2 offline");
+    assert.equal(store.getSnapshot().get("a3")?.error, undefined);
+
+    const callsBefore = mock.refetchLog.length;
+    failA1 = false;
+    // Retry only a1 and healthy a3; a2 should remain untouched
+    await store.retryFeeds(["a1", "a3"]);
+
+    const retriedAgents = mock.refetchLog.slice(callsBefore).map((c) => c.agentId);
+    assert.deepEqual(retriedAgents, ["a1"]);
+    assert.equal(store.getSnapshot().get("a1")?.error, undefined);
+    assert.equal(store.getSnapshot().get("a1")?.turns.length, 1);
+    assert.equal(store.getSnapshot().get("a1")?.loading, false);
+    assert.equal(store.getSnapshot().get("a2")?.error, "a2 offline");
+
+    // Retry all remaining errored feeds (a2)
+    const callsBeforeAll = mock.refetchLog.length;
+    failA2 = false;
+    await store.retryFeeds();
+    assert.deepEqual(
+      mock.refetchLog.slice(callsBeforeAll).map((c) => c.agentId),
+      ["a2"],
+    );
+    assert.equal(store.getSnapshot().get("a2")?.error, undefined);
+    assert.equal(store.getSnapshot().get("a2")?.turns.length, 1);
+
+    // Calling retryFeeds when no feed has an error is a no-op
+    const callsAfterRecovery = mock.refetchLog.length;
+    await store.retryFeeds();
+    assert.equal(mock.refetchLog.length, callsAfterRecovery);
+  });
 });

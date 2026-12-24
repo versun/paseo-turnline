@@ -75,7 +75,7 @@ export function TurnPrompt({
   const capturedLabel = prompt?.capturedAt ? formatClock(prompt.capturedAt) : "";
 
   const summary = useMemo(() => {
-    if (!result) return baseQuery.isError ? "Unavailable" : "";
+    if (!result) return baseQuery.isError ? "Unavailable" : "Loading...";
     if (result.status === "ok" && result.prompt) {
       const parts: string[] = [];
       if (result.provider) parts.push(result.provider);
@@ -95,7 +95,7 @@ export function TurnPrompt({
   }, [prompt?.tools, showAllTools]);
 
   if (knownUnsupported || result?.status === "unsupported") return null;
-  if (!result && !baseQuery.isError) return null;
+  const isInitialLoading = !result && !baseQuery.isError;
 
   const toggleMessages = () => {
     const next = !showMessages;
@@ -135,8 +135,9 @@ export function TurnPrompt({
     <View style={{ gap: 4 }}>
       <HoverPressable
         onPress={() => setOpen((v) => !v)}
+        disabled={isInitialLoading}
         accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
+        accessibilityState={{ expanded: isInitialLoading ? false : open, disabled: isInitialLoading }}
         style={(state) => ({
           flexDirection: "row",
           alignItems: "center",
@@ -144,20 +145,26 @@ export function TurnPrompt({
           paddingVertical: 6,
           paddingHorizontal: 8,
           borderRadius: 7,
-          backgroundColor: pressBg(state, tokens),
+          backgroundColor: isInitialLoading ? "transparent" : pressBg(state, tokens),
         })}
       >
         <Icon
-          name={open ? "ChevronDown" : "ChevronRight"}
+          name={open && !isInitialLoading ? "ChevronDown" : "ChevronRight"}
           size={12}
-          color={withAlpha(theme.colors.foregroundMuted, 0.75)}
+          color={withAlpha(theme.colors.foregroundMuted, isInitialLoading ? 0.45 : 0.75)}
         />
         <Icon name="Layers" size={14} color={theme.colors.foregroundMuted} />
         <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>
           Prompt context
         </Text>
         <Text
-          style={{ color: theme.colors.foregroundMuted, fontSize: 12, flex: 1 }}
+          style={{
+            color: isInitialLoading
+              ? withAlpha(theme.colors.foregroundMuted, 0.75)
+              : theme.colors.foregroundMuted,
+            fontSize: 12,
+            flex: 1,
+          }}
           numberOfLines={1}
         >
           {summary}
@@ -346,9 +353,36 @@ export function TurnPrompt({
               )}
 
               {showMessages && messagesError && !messagesQuery.isFetching && !prompt.messages && (
-                <Text style={{ color: theme.colors.statusDanger, fontSize: 11.5, marginLeft: 6 }}>
-                  {messagesError}
-                </Text>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    marginLeft: 6,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.statusDanger, fontSize: 11.5, flex: 1 }}>
+                    {messagesError}
+                  </Text>
+                  <HoverPressable
+                    onPress={() => {
+                      void messagesQuery.refetch();
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Retry loading context messages"
+                    style={(state) => ({
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: 6,
+                      backgroundColor: pressBg(state, tokens, tokens.subtlePillBg),
+                    })}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "500" }}>
+                      Retry
+                    </Text>
+                  </HoverPressable>
+                </View>
               )}
 
               {showMessages && prompt.messages && (
@@ -381,11 +415,34 @@ export function TurnPrompt({
             paddingVertical: 7,
             borderRadius: 8,
             backgroundColor: tokens.subtlePillBg,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
           }}
         >
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, flex: 1 }}>
             {unavailableMessage}
           </Text>
+          <HoverPressable
+            onPress={() => {
+              void baseQuery.refetch();
+            }}
+            disabled={baseQuery.isFetching}
+            accessibilityRole="button"
+            accessibilityLabel="Retry loading prompt context"
+            style={(state) => ({
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 6,
+              opacity: baseQuery.isFetching ? 0.6 : 1,
+              backgroundColor: pressBg(state, tokens, tokens.rowHoverBg),
+            })}
+          >
+            <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "500" }}>
+              {baseQuery.isFetching ? "Retrying…" : "Retry"}
+            </Text>
+          </HoverPressable>
         </View>
       )}
     </View>
