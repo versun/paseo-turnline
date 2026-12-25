@@ -13,6 +13,10 @@ type TimelinePage = Awaited<
   ReturnType<ReturnType<PluginPaseoApi["agents"]["ref"]>["timeline"]["refetch"]>
 >;
 
+type TimelineUpdate = Parameters<
+  Parameters<ReturnType<PluginPaseoApi["agents"]["ref"]>["timeline"]["subscribe"]>[0]
+>[0];
+
 const PAGE_SIZE = 150;
 
 interface StoredFeedEntry extends FeedEntry {
@@ -49,7 +53,17 @@ interface AgentFeed {
   loadingOlder: boolean;
   turnMeta: Map<string, TurnMeta>;
   agentRunning: boolean;
+  /** Tail/loadOlder failure; cleared by the next successful page. */
   error?: string;
+  /**
+   * Terminal subscription failure. Per the Paseo client contract a subscription
+   * error releases the observation, so the feed receives no more live events until
+   * a new subscription is created. Never cleared by refetches; only retryFeeds
+   * re-subscribing clears it.
+   */
+  subscriptionError?: string;
+  /** Monotonic counter of subscription attempts; invalidates stale subscribers. */
+  attachSeq: number;
   unsubscribe?: () => void;
 }
 
@@ -78,6 +92,7 @@ function emptyFeed(running: boolean): AgentFeed {
     loadingOlder: false,
     turnMeta: new Map(),
     agentRunning: running,
+    attachSeq: 0,
   };
 }
 
@@ -140,12 +155,21 @@ export class TurnFeedStore {
 
     for (const agentId of targetIds) {
       const feed = this.feeds.get(agentId);
-      if (!feed || !feed.error) continue;
+      if (!feed || (!feed.error && !feed.subscriptionError)) continue;
       feed.error = undefined;
       if (feed.entries.size === 0 && feed.liveItems.length === 0) {
         feed.loading = true;
       }
-      tasks.push(this.refetchTail(agentId, feed, { reset: false }, gen));
+      if (feed.subscriptionError) {
+        // The subscription is dead: refetching history alone would look recovered
+        // while live updates never resume. Rebuild the subscription; attach()
+        // re-fetches the tail with a reset once the new one is established.
+        feed.subscriptionError = undefined;
+        feed.unsubscribe?.();
+        tasks.push(this.attach(agentId, feed, gen));
+      } else {
+        tasks.push(this.refetchTail(agentId, feed, { reset: false }, gen));
+      }
     }
 
     if (tasks.length === 0) return;
@@ -191,8 +215,14 @@ export class TurnFeedStore {
   }
 
   private async attach(agentId: string, feed: AgentFeed, gen: number) {
-    const sub = this.paseo.agents.ref(agentId).timeline.subscribe((update) => {
-      if (gen !== this.generation || this.feeds.get(agentId) !== feed) return;
+    const attachSeq = ++feed.attachSeq;
+    const isCurrent = () =>
+      gen === this.generation &&
+      this.feeds.get(agentId) === feed &&
+      feed.attachSeq === attachSeq;
+
+    const handler = (update: TimelineUpdate) => {
+      if (!isCurrent()) return;
       const event = update.event;
       switch (event.type) {
         case "timeline": {
@@ -265,22 +295,38 @@ export class TurnFeedStore {
           void this.refetchTail(agentId, feed, { reset: true }, gen);
           return;
         case "error":
-          feed.error = event.error;
+          // Terminal: the client releases the observation when it raises this,
+          // so no live event will follow. Surfaced separately from fetch errors
+          // because a successful tail refetch must not silence it.
+          feed.subscriptionError = event.error;
           break;
         default:
           return;
       }
       this.emit();
-    });
-    feed.unsubscribe = () => sub();
+    };
 
+    let ready: Promise<void> | undefined;
     try {
-      await sub.ready;
-    } catch {
-      // Establishment failed; the error event path already surfaced it.
+      const sub = this.paseo.agents.ref(agentId).timeline.subscribe(handler);
+      feed.unsubscribe = () => sub();
+      ready = sub.ready;
+    } catch (error) {
+      feed.subscriptionError = error instanceof Error ? error.message : String(error);
+      this.emit();
     }
-    if (gen !== this.generation || this.feeds.get(agentId) !== feed) return;
-    await this.refetchTail(agentId, feed, { reset: false }, gen);
+
+    if (ready) {
+      try {
+        await ready;
+      } catch {
+        // Establishment failed; the error event path already surfaced it.
+      }
+    }
+    if (!isCurrent()) return;
+    // History may have advanced while the subscription was being established
+    // (or was dead, when attach() is a retry rebuild), so reconcile with a reset.
+    await this.refetchTail(agentId, feed, { reset: true }, gen);
   }
 
   private upsertLiveItem(feed: AgentFeed, next: LiveFeedEntry) {
@@ -532,7 +578,7 @@ export class TurnFeedStore {
         hasOlder: feed.hasOlder,
         loading: feed.loading,
         loadingOlder: feed.loadingOlder,
-        error: feed.error,
+        error: feed.subscriptionError ?? feed.error,
       });
     }
     this.snapshot = next;
