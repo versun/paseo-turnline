@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, it } from "node:test";
 import {
   antigravityConversationDbPath,
@@ -236,43 +237,44 @@ describe("readAntigravityPrompt", () => {
 
   it("reads uncheckpointed WAL writes without copying -shm and uses newer -wal mtime", async () => {
     const walDb = join(dir, "wal.db");
-    execFileSync("sqlite3", [
-      walDb,
-      `PRAGMA journal_mode=WAL;
-       CREATE TABLE gen_metadata (idx INTEGER, data BLOB, size INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (idx));`,
-    ]);
-    // Write the serialized request into -wal without checkpointing.
-    const blob = buildRequestBlob();
-    execFileSync("sqlite3", [
-      walDb,
-      `PRAGMA wal_autocheckpoint=0;
-       INSERT INTO gen_metadata VALUES (1, x'${blob.toString("hex")}', ${blob.length});`,
-    ]);
-    const oldTime = new Date("2026-01-01T00:00:00.000Z");
-    const newerWalTime = new Date("2026-06-15T12:34:56.000Z");
-    await utimes(walDb, oldTime, oldTime);
-    await utimes(`${walDb}-wal`, newerWalTime, newerWalTime);
+    const conn = new DatabaseSync(walDb);
+    try {
+      conn.exec(
+        `PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE gen_metadata (idx INTEGER, data BLOB, size INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (idx));`,
+      );
+      // Write the serialized request into -wal without checkpointing.
+      const blob = buildRequestBlob();
+      conn
+        .prepare("INSERT INTO gen_metadata VALUES (1, ?, ?)")
+        .run(blob, blob.length);
+      const oldTime = new Date("2026-01-01T00:00:00.000Z");
+      const newerWalTime = new Date("2026-06-15T12:34:56.000Z");
+      await utimes(walDb, oldTime, oldTime);
+      await utimes(`${walDb}-wal`, newerWalTime, newerWalTime);
 
-    const prompt = await readAntigravityPrompt({ dbPath: walDb });
-    assert.equal(prompt.model, "Gemini 4 Neon (XHigh)");
-    assert.equal(prompt.capturedAt, newerWalTime.toISOString());
+      const prompt = await readAntigravityPrompt({ dbPath: walDb });
+      assert.equal(prompt.model, "Gemini 4 Neon (XHigh)");
+      assert.equal(prompt.capturedAt, newerWalTime.toISOString());
 
-    // Updating the DB invalidates the cached snapshot.
-    const updatedBlob = fieldLen(
-      1,
-      Buffer.concat([
-        fieldLen(16, message([fieldLen(1, "identity"), fieldLen(2, "updated")])),
-        fieldLen(21, "Updated Model"),
-      ]),
-    );
-    execFileSync("sqlite3", [
-      walDb,
-      `PRAGMA wal_autocheckpoint=0;
-       UPDATE gen_metadata SET data = x'${updatedBlob.toString("hex")}', size = ${updatedBlob.length} WHERE idx = 1;`,
-    ]);
-    const refreshed = await readAntigravityPrompt({ dbPath: walDb });
-    assert.equal(refreshed.model, "Updated Model");
-    assert.deepEqual(refreshed.sections, [{ name: "identity", text: "updated" }]);
+      // Updating the DB invalidates the cached snapshot.
+      const updatedBlob = fieldLen(
+        1,
+        Buffer.concat([
+          fieldLen(16, message([fieldLen(1, "identity"), fieldLen(2, "updated")])),
+          fieldLen(21, "Updated Model"),
+        ]),
+      );
+      conn
+        .prepare("UPDATE gen_metadata SET data = ?, size = ? WHERE idx = 1")
+        .run(updatedBlob, updatedBlob.length);
+      const refreshed = await readAntigravityPrompt({ dbPath: walDb });
+      assert.equal(refreshed.model, "Updated Model");
+      assert.deepEqual(refreshed.sections, [{ name: "identity", text: "updated" }]);
+    } finally {
+      conn.close();
+    }
   });
 
   it("rejects an invalid timestamp and a missing db", async () => {

@@ -16,6 +16,9 @@
     "assets/prompt-context.png",
     "assets/execution-trace.png"
   ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --import ./tests/loader.mjs --test \"tests/**/*.test.ts\""
