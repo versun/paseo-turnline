@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   assignUsageToTurns,
+  buildToolbarSubtitleParts,
   buildTurnSummaryText,
   computeCacheHitRate,
   computeTurnCounts,
@@ -1225,5 +1226,47 @@ describe("cache hit rate & per-item usage attribution", () => {
       cachedInputTokens: 12_000,
       totalCostUsd: 0.03,
     });
+  });
+
+  it("formats toolbar subtitle parts for unfiltered and filtered turn sets", () => {
+    const allCounts = {
+      total: 12,
+      running: 1,
+      failed: 3,
+      tokensTotal: 120_000,
+      cacheHitRate: 0.5,
+      costTotal: 1.25,
+    };
+    const subsetCounts = {
+      total: 3,
+      running: 0,
+      failed: 3,
+      tokensTotal: 25_000,
+      cacheHitRate: 0.8,
+      costTotal: 0.25,
+    };
+    const emptyCounts = {
+      total: 0,
+      running: 0,
+      failed: 0,
+      tokensTotal: undefined,
+      cacheHitRate: undefined,
+      costTotal: undefined,
+    };
+
+    assert.deepEqual(buildToolbarSubtitleParts(emptyCounts, emptyCounts, false), []);
+    assert.deepEqual(buildToolbarSubtitleParts(allCounts, allCounts, false), [
+      "12 turns",
+      "120.0k tokens",
+      "50% cache",
+      "$1.25",
+    ]);
+    assert.deepEqual(buildToolbarSubtitleParts(allCounts, subsetCounts, true), [
+      "3 of 12 turns",
+      "25.0k tokens",
+      "80% cache",
+      "$0.250",
+    ]);
+    assert.deepEqual(buildToolbarSubtitleParts(allCounts, emptyCounts, true), ["0 of 12 turns"]);
   });
 });

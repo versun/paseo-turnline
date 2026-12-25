@@ -533,15 +533,19 @@ export function CalloutBox({
   icon,
   mono,
   numberOfLines,
+  trailing,
+  children,
   style,
   theme,
   tokens,
 }: {
   tone: "danger" | "warning" | "info";
-  text: string;
+  text?: string;
   icon?: string;
   mono?: boolean;
   numberOfLines?: number;
+  trailing?: ReactNode;
+  children?: ReactNode;
   style?: StyleProp<ViewStyle>;
   theme: PluginTheme;
   tokens: ThingsTokens;
@@ -575,19 +579,24 @@ export function CalloutBox({
           <Icon name={icon} size={14} color={palette.fg} />
         </View>
       )}
-      <Text
-        selectable={!numberOfLines}
-        numberOfLines={numberOfLines}
-        style={{
-          color: palette.fg,
-          fontSize: 12,
-          lineHeight: 18,
-          flex: 1,
-          fontFamily: mono ? tokens.monoFont : undefined,
-        }}
-      >
-        {text}
-      </Text>
+      {children ? (
+        <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
+      ) : (
+        <Text
+          selectable={!numberOfLines}
+          numberOfLines={numberOfLines}
+          style={{
+            color: palette.fg,
+            fontSize: 12,
+            lineHeight: 18,
+            flex: 1,
+            fontFamily: mono ? tokens.monoFont : undefined,
+          }}
+        >
+          {text}
+        </Text>
+      )}
+      {trailing}
     </View>
   );
 }

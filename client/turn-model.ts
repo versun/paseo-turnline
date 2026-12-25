@@ -228,6 +228,31 @@ export function computeTurnCounts(turns: readonly Turn[]): TurnCounts {
   };
 }
 
+export function buildToolbarSubtitleParts(
+  counts: TurnCounts,
+  filteredCounts: TurnCounts,
+  isFiltered: boolean,
+): string[] {
+  if (counts.total === 0) return [];
+  const activeCounts = isFiltered ? filteredCounts : counts;
+  const parts: string[] = [
+    isFiltered
+      ? `${filteredCounts.total} of ${plural(counts.total, "turn")}`
+      : plural(counts.total, "turn"),
+  ];
+  if (activeCounts.tokensTotal !== undefined) {
+    parts.push(`${formatTokens(activeCounts.tokensTotal)} tokens`);
+  }
+  if (activeCounts.cacheHitRate !== undefined) {
+    parts.push(`${formatCacheRate(activeCounts.cacheHitRate)} cache`);
+  }
+  if (activeCounts.costTotal !== undefined) {
+    const formatted = formatCost(activeCounts.costTotal);
+    if (formatted) parts.push(formatted);
+  }
+  return parts;
+}
+
 export function filterTurns(
   turns: readonly Turn[],
   options: {

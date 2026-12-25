@@ -18,11 +18,39 @@ interface MockPage {
   error: string | null;
 }
 
+interface MockSubscription {
+  handler: (update: any) => void;
+  released: boolean;
+}
+
 function createMockPaseo() {
-  const subscribers = new Map<string, (update: any) => void>();
+  // Models the real client contract: a subscription that raises an error event
+  // is released on the spot and never delivers again, and a failed establishment
+  // rejects `ready` while also raising that terminal error event.
+  const subscriptions = new Map<string, MockSubscription[]>();
+  const subscribeCounts = new Map<string, number>();
   const unsubCounts = new Map<string, number>();
   const refetchLog: Array<{ agentId: string; options: any }> = [];
   const handlers = new Map<string, (options: any) => Promise<MockPage>>();
+  const establishmentFailures = new Map<string, string[]>();
+
+  function listFor(agentId: string): MockSubscription[] {
+    let list = subscriptions.get(agentId);
+    if (!list) {
+      list = [];
+      subscriptions.set(agentId, list);
+    }
+    return list;
+  }
+
+  function latestActive(agentId: string): MockSubscription | undefined {
+    const list = subscriptions.get(agentId);
+    if (!list) return undefined;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (!list[i].released) return list[i];
+    }
+    return undefined;
+  }
 
   const paseo = {
     agents: {
@@ -30,12 +58,27 @@ function createMockPaseo() {
         return {
           timeline: {
             subscribe(handler: (update: any) => void) {
-              subscribers.set(agentId, handler);
+              subscribeCounts.set(agentId, (subscribeCounts.get(agentId) ?? 0) + 1);
+              const entry: MockSubscription = { handler, released: false };
+              listFor(agentId).push(entry);
+              let ready: Promise<void>;
+              const failure = establishmentFailures.get(agentId)?.shift();
+              if (failure !== undefined) {
+                entry.released = true;
+                ready = Promise.reject(new Error(failure));
+                // The store attaches its own catch; keep the mock silent either way.
+                ready.catch(() => {});
+                queueMicrotask(() => {
+                  entry.handler({ agentId, event: { type: "error", error: failure } });
+                });
+              } else {
+                ready = Promise.resolve();
+              }
               const unsub = (() => {
                 unsubCounts.set(agentId, (unsubCounts.get(agentId) ?? 0) + 1);
-                if (subscribers.get(agentId) === handler) subscribers.delete(agentId);
+                entry.released = true;
               }) as (() => void) & { ready: Promise<void> };
-              unsub.ready = Promise.resolve();
+              unsub.ready = ready;
               return unsub;
             },
             refetch(options: any) {
@@ -59,12 +102,34 @@ function createMockPaseo() {
 
   return {
     paseo,
+    /** Delivers to the newest live subscription, like the daemon would. */
     emit(agentId: string, update: any) {
-      subscribers.get(agentId)?.(update);
+      latestActive(agentId)?.handler(update);
+    },
+    /**
+     * Raises a terminal subscription error: the observation is released, so this
+     * subscriber never delivers again — matching the real client contract.
+     */
+    failSubscription(agentId: string, message: string) {
+      const entry = latestActive(agentId);
+      assert.ok(entry, `no active subscription for ${agentId}`);
+      entry.released = true;
+      entry.handler({ agentId, event: { type: "error", error: message } });
+    },
+    /** The next subscribe() for this agent fails establishment with this error. */
+    failNextSubscribe(agentId: string, message: string) {
+      const queue = establishmentFailures.get(agentId) ?? [];
+      queue.push(message);
+      establishmentFailures.set(agentId, queue);
+    },
+    /** Raw access to the n-th subscriber, including released ones. */
+    handlerAt(agentId: string, index: number): ((update: any) => void) | undefined {
+      return subscriptions.get(agentId)?.[index]?.handler;
     },
     setRefetch(agentId: string, fn: (options: any) => Promise<MockPage>) {
       handlers.set(agentId, fn);
     },
+    subscribeCounts,
     unsubCounts,
     refetchLog,
   };
@@ -949,5 +1014,406 @@ describe("TurnFeedStore", () => {
     assert.equal(items[1].item.type === "tool_call" && items[1].item.status, "completed");
     assert.equal("arrivalSeq" in items[0], false);
     assert.equal("liveRawSeq" in items[0], false);
+  });
+
+  it("retryFeeds clears errors and refetches only errored targeted feeds", async () => {
+    const mock = createMockPaseo();
+    let failA1 = true;
+    let failA2 = true;
+
+    mock.setRefetch("a1", async () => {
+      if (failA1) {
+        return { entries: [], hasOlder: false, startCursor: null, error: "a1 timeout" };
+      }
+      return {
+        entries: [
+          {
+            seqStart: 1,
+            seqEnd: 1,
+            timestamp: "2026-01-01T10:00:00Z",
+            turnId: "t1",
+            item: { type: "user_message", text: "Recovered a1" },
+          },
+        ],
+        hasOlder: false,
+        startCursor: { epoch: "e1", seq: 1 },
+        error: null,
+      };
+    });
+
+    mock.setRefetch("a2", async () => {
+      if (failA2) {
+        return { entries: [], hasOlder: false, startCursor: null, error: "a2 offline" };
+      }
+      return {
+        entries: [
+          {
+            seqStart: 1,
+            seqEnd: 1,
+            timestamp: "2026-01-01T10:01:00Z",
+            turnId: "t2",
+            item: { type: "user_message", text: "Recovered a2" },
+          },
+        ],
+        hasOlder: false,
+        startCursor: { epoch: "e1", seq: 1 },
+        error: null,
+      };
+    });
+
+    mock.setRefetch("a3", async () => ({
+      entries: [
+        {
+          seqStart: 1,
+          seqEnd: 1,
+          timestamp: "2026-01-01T10:02:00Z",
+          turnId: "t3",
+          item: { type: "user_message", text: "Healthy a3" },
+        },
+      ],
+      hasOlder: false,
+      startCursor: { epoch: "e1", seq: 1 },
+      error: null,
+    }));
+
+    const store = new TurnFeedStore(mock.paseo);
+    store.setAgents([
+      { id: "a1", running: false },
+      { id: "a2", running: false },
+      { id: "a3", running: false },
+    ]);
+    await flush();
+
+    assert.equal(store.getSnapshot().get("a1")?.error, "a1 timeout");
+    assert.equal(store.getSnapshot().get("a2")?.error, "a2 offline");
+    assert.equal(store.getSnapshot().get("a3")?.error, undefined);
+
+    const callsBefore = mock.refetchLog.length;
+    failA1 = false;
+    // Retry only a1 and healthy a3; a2 should remain untouched
+    await store.retryFeeds(["a1", "a3"]);
+
+    const retriedAgents = mock.refetchLog.slice(callsBefore).map((c) => c.agentId);
+    assert.deepEqual(retriedAgents, ["a1"]);
+    assert.equal(store.getSnapshot().get("a1")?.error, undefined);
+    assert.equal(store.getSnapshot().get("a1")?.turns.length, 1);
+    assert.equal(store.getSnapshot().get("a1")?.loading, false);
+    assert.equal(store.getSnapshot().get("a2")?.error, "a2 offline");
+
+    // Retry all remaining errored feeds (a2)
+    const callsBeforeAll = mock.refetchLog.length;
+    failA2 = false;
+    await store.retryFeeds();
+    assert.deepEqual(
+      mock.refetchLog.slice(callsBeforeAll).map((c) => c.agentId),
+      ["a2"],
+    );
+    assert.equal(store.getSnapshot().get("a2")?.error, undefined);
+    assert.equal(store.getSnapshot().get("a2")?.turns.length, 1);
+
+    // Calling retryFeeds when no feed has an error is a no-op
+    const callsAfterRecovery = mock.refetchLog.length;
+    await store.retryFeeds();
+    assert.equal(mock.refetchLog.length, callsAfterRecovery);
+
+    // A fetch error never killed the subscription: retrying refetched in place
+    // without re-subscribing, and live events keep flowing on the original subscriber.
+    assert.equal(mock.subscribeCounts.get("a1"), 1);
+    mock.emit("a1", {
+      agentId: "a1",
+      timestamp: "2026-01-01T10:00:30Z",
+      seq: 2,
+      event: {
+        type: "timeline",
+        turnId: "t1",
+        provider: "pi",
+        item: { type: "assistant_message", text: "Live after fetch retry" },
+      },
+    });
+    assert.equal(
+      store
+        .getSnapshot()
+        .get("a1")!
+        .turns[0].items.some(
+          (e) => e.item.type === "assistant_message" && e.item.text === "Live after fetch retry",
+        ),
+      true,
+    );
+  });
+
+  it("retryFeeds rebuilds a terminal subscription error and resumes live updates", async () => {
+    const mock = createMockPaseo();
+    let tailCalls = 0;
+    mock.setRefetch("a1", async () => {
+      tailCalls += 1;
+      if (tailCalls === 1) {
+        return {
+          entries: [
+            {
+              seqStart: 1,
+              seqEnd: 1,
+              timestamp: "2026-01-01T10:00:00Z",
+              turnId: "t1",
+              item: { type: "user_message", text: "Before outage" },
+            },
+          ],
+          hasOlder: false,
+          startCursor: { epoch: "e1", seq: 1 },
+          error: null,
+        };
+      }
+      return {
+        entries: [
+          {
+            seqStart: 1,
+            seqEnd: 1,
+            timestamp: "2026-01-01T10:00:00Z",
+            turnId: "t1",
+            item: { type: "user_message", text: "Before outage" },
+          },
+          {
+            seqStart: 2,
+            seqEnd: 2,
+            timestamp: "2026-01-01T10:00:20Z",
+            turnId: "t1",
+            item: { type: "assistant_message", text: "After outage" },
+          },
+        ],
+        hasOlder: false,
+        startCursor: { epoch: "e1", seq: 1 },
+        error: null,
+      };
+    });
+
+    const store = new TurnFeedStore(mock.paseo);
+    store.setAgents([{ id: "a1", running: false }]);
+    await flush();
+    assert.equal(store.getSnapshot().get("a1")?.error, undefined);
+    assert.equal(mock.subscribeCounts.get("a1"), 1);
+
+    // Terminal subscription error: the client releases the observation.
+    mock.failSubscription("a1", "timeline subscription lost");
+    assert.equal(store.getSnapshot().get("a1")?.error, "timeline subscription lost");
+
+    // The dead subscriber receives nothing more, so this event is simply lost.
+    mock.emit("a1", {
+      agentId: "a1",
+      timestamp: "2026-01-01T10:00:10Z",
+      seq: 2,
+      event: {
+        type: "timeline",
+        turnId: "t1",
+        provider: "pi",
+        item: { type: "assistant_message", text: "While dead" },
+      },
+    });
+    assert.equal(
+      store
+        .getSnapshot()
+        .get("a1")!
+        .turns[0].items.some((e) => e.item.type === "assistant_message"),
+      false,
+    );
+
+    // Retry must create a NEW subscription, refetch the tail, and clear the error.
+    await store.retryFeeds(["a1"]);
+    assert.equal(mock.subscribeCounts.get("a1"), 2);
+    assert.equal(store.getSnapshot().get("a1")?.error, undefined);
+    const recovered = store.getSnapshot().get("a1")!;
+    assert.equal(
+      recovered.turns[0].items.some(
+        (e) => e.item.type === "assistant_message" && e.item.text === "After outage",
+      ),
+      true,
+    );
+
+    // Live updates flow again on the new subscription.
+    mock.emit("a1", {
+      agentId: "a1",
+      timestamp: "2026-01-01T10:00:30Z",
+      seq: 3,
+      event: {
+        type: "timeline",
+        turnId: "t1",
+        provider: "pi",
+        item: { type: "assistant_message", text: "Live again" },
+      },
+    });
+    assert.equal(
+      store
+        .getSnapshot()
+        .get("a1")!
+        .turns[0].items.some(
+          (e) => e.item.type === "assistant_message" && e.item.text === "Live again",
+        ),
+      true,
+    );
+  });
+
+  it("does not mask a failed initial subscription establishment behind a successful tail refetch", async () => {
+    const mock = createMockPaseo();
+    mock.failNextSubscribe("a1", "timeline subscribe rejected");
+    mock.setRefetch("a1", async () => ({
+      entries: [
+        {
+          seqStart: 1,
+          seqEnd: 1,
+          timestamp: "2026-01-01T10:00:00Z",
+          turnId: "t1",
+          item: { type: "user_message", text: "History still visible" },
+        },
+      ],
+      hasOlder: false,
+      startCursor: { epoch: "e1", seq: 1 },
+      error: null,
+    }));
+
+    const store = new TurnFeedStore(mock.paseo);
+    store.setAgents([{ id: "a1", running: false }]);
+    await flush();
+
+    // The tail refetch succeeds and history renders, but the error MUST survive:
+    // the live subscription is dead and the user has to know.
+    assert.equal(store.getSnapshot().get("a1")?.turns.length, 1);
+    assert.equal(store.getSnapshot().get("a1")?.loading, false);
+    assert.equal(store.getSnapshot().get("a1")?.error, "timeline subscribe rejected");
+
+    // Retry rebuilds the subscription; when establishment fails again the error resurfaces.
+    mock.failNextSubscribe("a1", "still broken");
+    await store.retryFeeds(["a1"]);
+    assert.equal(mock.subscribeCounts.get("a1"), 2);
+    assert.equal(store.getSnapshot().get("a1")?.error, "still broken");
+
+    // Once establishment succeeds the feed recovers fully, live updates included.
+    await store.retryFeeds(["a1"]);
+    assert.equal(mock.subscribeCounts.get("a1"), 3);
+    assert.equal(store.getSnapshot().get("a1")?.error, undefined);
+    mock.emit("a1", {
+      agentId: "a1",
+      timestamp: "2026-01-01T10:00:30Z",
+      seq: 2,
+      event: {
+        type: "timeline",
+        turnId: "t1",
+        provider: "pi",
+        item: { type: "assistant_message", text: "Live after repair" },
+      },
+    });
+    assert.equal(
+      store
+        .getSnapshot()
+        .get("a1")!
+        .turns[0].items.some(
+          (e) => e.item.type === "assistant_message" && e.item.text === "Live after repair",
+        ),
+      true,
+    );
+  });
+
+  it("drops stale in-flight refetches and zombie events across a subscription rebuild", async () => {
+    const mock = createMockPaseo();
+    const resolvers: Array<(page: MockPage) => void> = [];
+    mock.setRefetch(
+      "a1",
+      () =>
+        new Promise<MockPage>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    const store = new TurnFeedStore(mock.paseo);
+    store.setAgents([{ id: "a1", running: true }]);
+    await flush();
+
+    resolvers[0]({
+      entries: [
+        {
+          seqStart: 1,
+          seqEnd: 1,
+          timestamp: "2026-01-01T10:00:00Z",
+          turnId: "t1",
+          item: { type: "user_message", text: "Original" },
+        },
+      ],
+      hasOlder: false,
+      startCursor: { epoch: "e1", seq: 1 },
+      error: null,
+    });
+    await flush();
+
+    // turn_completed starts a tail refetch that stays in flight.
+    mock.emit("a1", {
+      agentId: "a1",
+      timestamp: "2026-01-01T10:00:01Z",
+      event: { type: "turn_completed", turnId: "t1", provider: "pi" },
+    });
+    assert.equal(resolvers.length, 2);
+
+    // The subscription dies; retry rebuilds it, which starts another tail refetch.
+    const deadHandler = mock.handlerAt("a1", 0);
+    assert.ok(deadHandler);
+    mock.failSubscription("a1", "boom");
+    const retryPromise = store.retryFeeds(["a1"]);
+    await flush();
+    assert.equal(mock.subscribeCounts.get("a1"), 2);
+    assert.equal(resolvers.length, 3);
+
+    resolvers[2]({
+      entries: [
+        {
+          seqStart: 1,
+          seqEnd: 1,
+          timestamp: "2026-01-01T10:00:00Z",
+          turnId: "t1",
+          item: { type: "user_message", text: "Rebuilt" },
+        },
+      ],
+      hasOlder: false,
+      startCursor: { epoch: "e1", seq: 1 },
+      error: null,
+    });
+    await retryPromise;
+    assert.equal(store.getSnapshot().get("a1")?.error, undefined);
+    assert.equal(store.getSnapshot().get("a1")?.turns[0].prompt, "Rebuilt");
+
+    // The stale pre-rebuild tail resolves late -> out of order, must be dropped.
+    resolvers[1]({
+      entries: [
+        {
+          seqStart: 50,
+          seqEnd: 50,
+          timestamp: "2026-01-01T10:00:05Z",
+          turnId: "stale",
+          item: { type: "user_message", text: "Stale pre-rebuild" },
+        },
+      ],
+      hasOlder: true,
+      startCursor: { epoch: "e1", seq: 1 },
+      error: null,
+    });
+    await flush();
+    assert.equal(store.getSnapshot().get("a1")?.turns.length, 1);
+    assert.equal(store.getSnapshot().get("a1")?.turns[0].prompt, "Rebuilt");
+
+    // A zombie event squeezed out of the released subscriber is dropped by the
+    // attach-generation guard.
+    deadHandler({
+      agentId: "a1",
+      timestamp: "2026-01-01T10:00:09Z",
+      seq: 9,
+      event: {
+        type: "timeline",
+        turnId: "t1",
+        provider: "pi",
+        item: { type: "user_message", text: "Zombie" },
+      },
+    });
+    assert.equal(
+      store
+        .getSnapshot()
+        .get("a1")!
+        .turns[0].items.some((e) => e.item.type === "user_message" && e.item.text === "Zombie"),
+      false,
+    );
   });
 });
